@@ -4,6 +4,9 @@ A virtual fireplace, except the fire is a close-up of the Eye of Sauron. Rust co
 WebAssembly, rendered with WebGL2, with a procedural soundscape. There are no image or audio
 files: every flame and every crackle is generated.
 
+Live at <https://funfetched.github.io/sauron/>. Every push to `main` rebuilds it
+(`.github/workflows/pages.yml`).
+
 ## Run it
 
 ```sh
