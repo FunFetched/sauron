@@ -51,7 +51,17 @@ features = [
   "OscillatorNode",
   "OscillatorType",
   "StereoPannerNode",
-    "WaveShaperNode",
+  "WaveShaperNode",
+  "CanvasRenderingContext2d",
+  "HtmlMediaElement",
+  "HtmlVideoElement",
+  "ImageData",
+  "MediaDevices",
+  "MediaStream",
+  "MediaStreamConstraints",
+  "MediaStreamTrack",
+  "Node",
+  "Storage",
 ]
 
 [profile.release]

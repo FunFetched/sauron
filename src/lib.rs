@@ -1,8 +1,9 @@
 //! The Eye of Sauron as a virtual fireplace.
 //!
 //! Rust drives everything: the eye's behaviour, the frame loop, input, the
-//! procedural soundscape, adaptive resolution and the screen wake lock. The
-//! picture itself is a single fragment shader (`shaders/eye.frag`).
+//! procedural soundscape, watching the room through the webcam, adaptive
+//! resolution and the screen wake lock. The picture itself is a single
+//! fragment shader (`shaders/eye.frag`).
 //!
 //! URL parameters, mostly for testing: `?t=<seconds>` starts the fire's clock
 //! later, `?q=<0.1..1>` pins the render scale, `?seed=<n>` fixes the RNG.
@@ -17,17 +18,30 @@ use web_sys::{
 };
 
 mod audio;
+mod camera;
 pub mod eye;
+pub mod motion;
 mod render;
 pub mod rng;
 
-use eye::{Eye, V2};
+use camera::{Camera, Status as CameraStatus};
+use eye::{Eye, Sighting, V2};
 use render::{Renderer, Uniforms};
 use rng::Rng;
 
 /// How far the slit may travel from the centre, in eye units (screen heights).
 /// The x reach must match GAZE_X in shaders/eye.frag.
 const GAZE_REACH: V2 = V2 { x: 0.15, y: 0.055 };
+/// Gaze asked for by the pointer at the edge of the screen; past 1 is clamped,
+/// so the eye looks fully aside a little before the pointer reaches the edge.
+const POINTER_REACH: V2 = V2 { x: 1.1, y: 1.25 };
+/// Gaze asked for by movement at the edge of the camera's picture. People
+/// rarely move right at the edge, so this reaches further.
+const MOTION_REACH: V2 = V2 { x: 1.3, y: 1.2 };
+/// Remembers whether the camera was on, so it comes back on the next visit.
+const CAMERA_KEY: &str = "sauron.camera";
+/// Remembers whether the camera's left and right are flipped.
+const FLIP_KEY: &str = "sauron.flip";
 /// Half-width of the fire's body in eye units; its jets run on past this.
 /// Narrower screens shrink the eye until the body fits.
 const BODY_HALF_WIDTH: f32 = 0.56;
@@ -71,7 +85,12 @@ pub fn start() -> Result<(), JsValue> {
     let mut rng = Rng::new(seed);
     let eye = Eye::new(&mut rng);
     let now = now(&window);
-    let app = App {
+    let camera = Camera::new(&document)
+        .inspect_err(|e| web_sys::console::warn_2(&"no camera support:".into(), e))
+        .ok();
+    let camera_wanted = camera.is_some() && stored(&window, CAMERA_KEY).as_deref() == Some("on");
+    let camera_flipped = stored(&window, FLIP_KEY).as_deref() == Some("on");
+    let mut app = App {
         window: window.clone(),
         document: document.clone(),
         canvas: canvas.clone(),
@@ -80,6 +99,9 @@ pub fn start() -> Result<(), JsValue> {
         eye,
         rng,
         sound: None,
+        camera,
+        camera_wanted,
+        camera_flipped,
         quality: Quality::new(params.quality),
         last_ts: None,
         shader_time: params.time.unwrap_or(0.0),
@@ -90,6 +112,9 @@ pub fn start() -> Result<(), JsValue> {
         hint_shown: true,
         cursor_shown: true,
     };
+    if app.camera_wanted && !document.hidden() {
+        app.start_camera();
+    }
     app.refresh_hint_text();
     let app = Rc::new(RefCell::new(app));
 
@@ -108,6 +133,12 @@ struct App {
     eye: Eye,
     rng: Rng,
     sound: Option<audio::Soundscape>,
+    camera: Option<Camera>,
+    /// The camera should be on whenever the page is visible.
+    camera_wanted: bool,
+    /// Movement on the viewer's left makes the eye look right, and the other
+    /// way round. Off by default: the eye looks towards whoever moved.
+    camera_flipped: bool,
     quality: Quality,
     last_ts: Option<f64>,
     shader_time: f64,
@@ -141,9 +172,22 @@ impl App {
             self.eye.kindle(1.0);
         }
 
+        let motion = match &mut self.camera {
+            Some(camera) => {
+                if camera.poll(ts) {
+                    self.on_camera_status(ts);
+                }
+                self.camera.as_mut().and_then(|c| c.sighting(ts, dt as f32))
+            }
+            None => None,
+        };
+        // The pointer, when someone is using it, outranks movement in the room.
         let pointer = self.pointer.filter(|_| ts - self.pointer_moved_at < POINTER_INTEREST_MS);
-        let wanted = pointer.map(|p| V2::new(p.x * 1.1, p.y * 1.25));
-        let events = self.eye.update(dt as f32, wanted, &mut self.rng);
+        let flip = if self.camera_flipped { -1.0 } else { 1.0 };
+        let seen = pointer
+            .map(|p| Sighting::pointer(V2::new(p.x * POINTER_REACH.x, p.y * POINTER_REACH.y)))
+            .or_else(|| motion.map(|m| Sighting::motion(V2::new(flip * m.x * MOTION_REACH.x, m.y * MOTION_REACH.y))));
+        let events = self.eye.update(dt as f32, seen, &mut self.rng);
         let look = self.eye.look();
 
         if let Some(sound) = &mut self.sound {
@@ -215,9 +259,82 @@ impl App {
             Some(s) if !s.muted() => "click to mute",
             _ => "click for sound",
         };
+        let camera = match self.camera.as_ref().map(Camera::status) {
+            None => None,
+            Some(CameraStatus::Off) => Some("C for camera"),
+            Some(CameraStatus::Starting) => Some("opening the camera…"),
+            Some(CameraStatus::On) => Some("C to close camera"),
+            Some(CameraStatus::Failed(why)) => Some(*why),
+        };
+        let flip = match self.camera.as_ref().map(Camera::status) {
+            Some(CameraStatus::On) if self.camera_flipped => Some("X to unflip left/right"),
+            Some(CameraStatus::On) => Some("X to flip left/right"),
+            _ => None,
+        };
+        // On a narrow screen the hint wraps, but only between its parts.
+        let text = [Some(sound), camera, flip, Some("F for fullscreen")]
+            .into_iter()
+            .flatten()
+            .map(|part| part.replace(' ', "\u{a0}"))
+            .collect::<Vec<_>>()
+            .join("\u{a0}\u{a0}·  ");
         if let Some(h) = &self.hint {
-            h.set_text_content(Some(&format!("{sound}  ·  F for fullscreen")));
+            h.set_text_content(Some(&text));
         }
+    }
+
+    fn toggle_camera(&mut self) {
+        if self.camera.is_none() {
+            return;
+        }
+        self.camera_wanted = !self.camera_wanted;
+        store(&self.window, CAMERA_KEY, if self.camera_wanted { "on" } else { "off" });
+        if self.camera_wanted {
+            self.start_camera();
+        } else if let Some(c) = &mut self.camera {
+            c.stop();
+        }
+        self.refresh_hint_text();
+        self.active_at = now(&self.window);
+    }
+
+    fn toggle_flip(&mut self) {
+        if self.camera.is_none() {
+            return;
+        }
+        self.camera_flipped = !self.camera_flipped;
+        store(&self.window, FLIP_KEY, if self.camera_flipped { "on" } else { "off" });
+        self.refresh_hint_text();
+        self.active_at = now(&self.window);
+    }
+
+    fn start_camera(&mut self) {
+        if let Some(c) = &mut self.camera {
+            c.start(&self.window);
+            if matches!(c.status(), CameraStatus::Failed(_)) {
+                self.camera_failed();
+            }
+        }
+    }
+
+    fn on_camera_status(&mut self, now: f64) {
+        if self.camera.as_ref().is_some_and(|c| matches!(c.status(), CameraStatus::Failed(_))) {
+            self.camera_failed();
+        }
+        self.refresh_hint_text();
+        self.active_at = now;
+    }
+
+    /// Shows why, and stops asking: pressing C tries again.
+    fn camera_failed(&mut self) {
+        if let Some(c) = &self.camera
+            && let CameraStatus::Failed(why) = c.status()
+        {
+            web_sys::console::warn_1(&format!("camera: {why}").into());
+        }
+        self.camera_wanted = false;
+        store(&self.window, CAMERA_KEY, "off");
+        self.active_at = now(&self.window);
     }
 
     fn on_pointer_move(&mut self, e: &MouseEvent) {
@@ -265,6 +382,16 @@ impl App {
         let hidden = self.document.hidden();
         if let Some(s) = &self.sound {
             s.set_suspended(hidden);
+        }
+        // Nobody is looking at the eye, so it stops looking back, and the
+        // camera's light goes off.
+        if hidden {
+            if let Some(c) = &mut self.camera {
+                c.stop();
+            }
+        } else if self.camera_wanted {
+            self.start_camera();
+            self.refresh_hint_text();
         }
         if !hidden {
             // The wake lock is released whenever the page is hidden.
@@ -354,6 +481,17 @@ fn now(window: &Window) -> f64 {
     window.performance().map_or(0.0, |p| p.now())
 }
 
+fn stored(window: &Window, key: &str) -> Option<String> {
+    window.local_storage().ok().flatten()?.get_item(key).ok().flatten()
+}
+
+/// Remembering is a nicety: private browsing may refuse it.
+fn store(window: &Window, key: &str, value: &str) {
+    if let Ok(Some(storage)) = window.local_storage() {
+        let _ = storage.set_item(key, value);
+    }
+}
+
 fn install_handlers(
     app: &Rc<RefCell<App>>,
     window: &Window,
@@ -372,6 +510,8 @@ fn install_handlers(
         }
         match e.key().as_str() {
             "f" | "F" => app.toggle_fullscreen(),
+            "c" | "C" => app.toggle_camera(),
+            "x" | "X" => app.toggle_flip(),
             "m" | "M" | " " => {
                 e.prevent_default();
                 app.toggle_sound();
